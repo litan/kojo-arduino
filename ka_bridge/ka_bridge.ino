@@ -142,16 +142,17 @@ signed int readSignedInt() {
 }
 
 char* readString() {
+  // Reused by sequential commands; 60 text bytes plus the terminating NUL.
+  static char buf[IN_PACK_MAX_SIZE - 4 + 1];
   if (packetSize - counter < 2) {
     sendLog("Missing string length.");
     return NULL;
   }
   int len = readInt();
-  if (len < 0 || len != packetSize - counter) {
+  if (len < 0 || len >= sizeof(buf) || len != packetSize - counter) {
     sendLog("Invalid string length.");
     return NULL;
   }
-  char* buf = new char[len+1];
   for (int i=0; i < len; i++){
     buf[i] = readByte();
   }
@@ -306,7 +307,6 @@ void dispatchProc() {
           if (str == NULL) break;
           debugLog(String("softSerial.println(") + str + ")");
           returnInt(3, 4, softSerial->println(str));
-          delete[] str;
           break;
         }
       }
@@ -374,7 +374,6 @@ void dispatchProc() {
           if (str == NULL) break;
           display.println(str);
           display.display(); 
-          delete[] str;
           break;
         }
         case 4: // startscrollright
