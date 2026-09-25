@@ -11,11 +11,11 @@
 #define OUT_PACK_HDR_SIZE (3) // ret val type, ns, and proc
 
 // Put in a delay of at least 100ms in your Kojo loop if you turn debug on
-// #define DEBUG
+#define DEBUG
 // #define ZUMO
 
 #ifdef DEBUG
- #define debugLog(x)  log(x)
+ #define debugLog(x)  sendLog(x)
 #else
  #define debugLog(x)
 #endif
@@ -59,7 +59,7 @@ byte triggerPin, echoPin;
 void setup() {
   Serial.begin(115200);
   delay(10);
-  // log("Board (re)starting.");
+  // sendLog("Board (re)starting.");
   counter = 0;
   state = 1;
 }
@@ -99,8 +99,22 @@ int len(const char str[]) {
   return len;
 }
 
-void log(String msg) {
-  returnString(0, -1, msg);
+void sendLog(String msg) {
+  int available = Serial.availableForWrite();
+  int overhead = 1 + OUT_PACK_HDR_SIZE; // length + reply header
+
+  if (available <= overhead) {
+    return; // no room for text
+  }
+
+  int textLen = min((int)msg.length(), available - overhead);
+  textLen = min(textLen, 61); // 64-byte payload minus reply header
+
+  writeByte(OUT_PACK_HDR_SIZE + textLen);
+  writeHeader(3, 0, 255); // log reply
+  for (int i = 0; i < textLen; i++) {
+    writeByte(msg[i]);
+  }
 }
 
 byte readByte() {
@@ -179,15 +193,6 @@ void returnLong(byte ns, byte proc, unsigned long longRet) {
   writeLong(longRet);
 }
 
-void returnString(byte ns, byte proc, String msg) {
-  int len = msg.length();
-  writeByte(OUT_PACK_HDR_SIZE + len);
-  writeHeader(3, ns, proc);
-  byte buf[len+1];
-  msg.getBytes(buf, len+1);
-  writeArray(buf, len);
-}
-
 void dispatchProc() {
   byte b1, b2;
   unsigned int i1, i2;
@@ -198,7 +203,7 @@ void dispatchProc() {
     case 0: // meta
       switch (proc) {
         case 1: // kojo ping
-          log(String("Board Ready"));
+          sendLog(String("Board Ready"));
           returnInt(0, 1, 0xF0F0);
           break;
       }
