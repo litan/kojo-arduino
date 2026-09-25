@@ -7,7 +7,7 @@
  * the License at http://www.gnu.org/copyleft/gpl.html
  */
 
-#define IN_PACK_MAX_SIZE (10) // ns, proc, and eight more bytes for args
+#define IN_PACK_MAX_SIZE (64) // payload only -- ns, proc, etc; string commands allow 60 text bytes
 #define OUT_PACK_HDR_SIZE (3) // ret val type, ns, and proc
 
 // Put in a delay of at least 100ms in your Kojo loop if you turn debug on
@@ -72,7 +72,16 @@ void serialEvent() {
     switch (state) {
       case 1: // new packet
         packetSize = Serial.read();
-        state = 2;
+        if (packetSize < 2 || packetSize > IN_PACK_MAX_SIZE) {
+          // A bad length may mean lost framing. Discard input until reset.
+          state = 3;
+          sendLog("Invalid packet size; reset board.");
+        } else {
+          state = 2;
+        }
+        break;
+      case 3: // invalid packet length; board reset required
+        Serial.read();
         break;
       case 2: // reading packet 
         byte input = Serial.read();
@@ -133,7 +142,15 @@ signed int readSignedInt() {
 }
 
 char* readString() {
+  if (packetSize - counter < 2) {
+    sendLog("Missing string length.");
+    return NULL;
+  }
   int len = readInt();
+  if (len < 0 || len != packetSize - counter) {
+    sendLog("Invalid string length.");
+    return NULL;
+  }
   char* buf = new char[len+1];
   for (int i=0; i < len; i++){
     buf[i] = readByte();
@@ -286,9 +303,10 @@ void dispatchProc() {
           break;
         case 4: { // println
           char* str = readString();
+          if (str == NULL) break;
           debugLog(String("softSerial.println(") + str + ")");
           returnInt(3, 4, softSerial->println(str));
-          delete str;
+          delete[] str;
           break;
         }
       }
@@ -353,9 +371,10 @@ void dispatchProc() {
           break;
         case 3: { // println
           char* str = readString();
+          if (str == NULL) break;
           display.println(str);
           display.display(); 
-          delete str;
+          delete[] str;
           break;
         }
         case 4: // startscrollright

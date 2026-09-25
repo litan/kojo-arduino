@@ -37,6 +37,7 @@ def writeArray(arr: Array[Byte]) {
 
 val MaxArduinoInt = math.pow(2, 16).toInt
 val MaxArduinoByte = math.pow(2, 8).toInt
+val MaxArduinoStringBytes = 60 // 64-byte payload minus namespace, procedure, and string length
 
 // write out an arduino unsigned int
 val intArray = new Array[Byte](2)
@@ -410,13 +411,15 @@ object SoftSerial {
     }
 
     def println(s: String): Int = {
-        val len = s.length
+        val data = s.getBytes("US-ASCII")
+        val len = data.length
+        require(len <= MaxArduinoStringBytes, s"SoftSerial.println() - text must be at most $MaxArduinoStringBytes encoded bytes")
         val command = Array[Byte](2 + 2 + len, 3, 4)
         //                        sz,ns,cmd
         intPromise = Promise()
         writeArray(command)
         writeInt(len)
-        writeString(s)
+        writeArray(data)
         awaitResult(intPromise.future)
     }
 }
@@ -484,12 +487,14 @@ object Oled {
     }
 
     def println(msg: String) {
-        val len = msg.length
+        val data = msg.getBytes("US-ASCII")
+        val len = data.length
+        require(len <= MaxArduinoStringBytes, s"Oled.println() - text must be at most $MaxArduinoStringBytes encoded bytes")
         val command = Array[Byte](2 + 2 + len, 6, 3)
         //                        sz,ns,cmd
         writeArray(command)
         writeInt(len)
-        writeString(msg)
+        writeArray(data)
     }
 
     def startScrollRight(start: Byte, end: Byte) {
