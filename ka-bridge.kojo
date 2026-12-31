@@ -202,7 +202,12 @@ runInBackground {
             SerialPort.DATABITS_8,
             SerialPort.STOPBITS_1,
             SerialPort.PARITY_NONE)
-        serialPort.setEventsMask(SerialPort.MASK_RXCHAR);
+    }
+
+    def attachReader() {
+        // Clear any stale bytes or ESP32 ROM boot banner received during reset
+        serialPort.purgePort(SerialPort.PURGE_RXCLEAR)
+        serialPort.setEventsMask(SerialPort.MASK_RXCHAR)
         serialPort.addEventListener(new SerialPortReader())
     }
 
@@ -233,8 +238,9 @@ runInBackground {
     def connectAndCheck(portName: String): Boolean = {
         try {
             connect(portName)
-            debugMsg("Connection done; pinging soon...")
+            debugMsg("Connection done; waiting for board startup...")
             pause(2)
+            attachReader()
             debugMsg("Pinging...")
             val good = ping()
             if (!good) {
@@ -243,7 +249,17 @@ runInBackground {
             good
         }
         catch {
+            case e: InterruptedException =>
+                try {
+                    if (serialPort != null && serialPort.isOpened()) serialPort.closePort()
+                }
+                catch { case _: Throwable => }
+                throw e
             case t: Throwable =>
+                try {
+                    if (serialPort != null && serialPort.isOpened()) serialPort.closePort()
+                }
+                catch { case _: Throwable => }
                 println(s"Connect hurdle: $t")
                 false
         }
@@ -268,7 +284,8 @@ runInBackground {
     if (!arduinoPort.isDefined) {
         val names = SerialPortList.getPortNames
         println(s"Available Ports: ${names.toList}")
-        arduinoPort = names.find { portName =>
+        val candidates = if (knownPort != null) names.filterNot(_ == knownPort) else names
+        arduinoPort = candidates.find { portName =>
             val good = connectAndCheck(portName)
             if (good) {
                 prefs.put("arduino.port", portName)
@@ -551,6 +568,7 @@ object Oled {
 
 val INPUT, LOW = 0.toByte
 val OUTPUT, HIGH = 1.toByte
+val INPUT_PULLUP = 2.toByte
 
 def delay(n: Long) = Thread.sleep(n)
 def millis = epochTimeMillis
