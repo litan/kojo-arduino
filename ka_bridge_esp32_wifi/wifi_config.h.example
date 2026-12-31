@@ -1,0 +1,19 @@
+#pragma once
+#include <stdint.h>
+
+// Copy this file to wifi_config.h and fill in your Wi-Fi credentials.
+// wifi_config.h is gitignored so your password is not committed.
+
+// Uncomment to make the ESP32 create its own Wi-Fi hotspot (192.168.4.1)
+// instead of joining an existing Wi-Fi network (STA mode).
+// #define WIFI_AP_MODE
+
+#ifdef WIFI_AP_MODE
+const char* AP_PASS = "kojo1234"; // at least 8 chars for WPA2
+#else
+const char* WIFI_SSID = "YOUR_WIFI_SSID";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+#endif
+
+const char* MDNS_NAME = "kojo-esp32"; // reachable as kojo-esp32.local
+const uint16_t TCP_PORT = 7777;

@@ -8,28 +8,24 @@
  *
  * Wi-Fi / TCP ESP32 / ESP32-S3 port of ka_bridge (core built-ins only;
  * no external libraries required).
+ *
+ * Wire format:
+ *   Command: [payloadLen (2..64)] [ns] [proc] [args...]
+ *   Reply:   [payloadLen (3..64)] [retType] [ns] [proc] [value...]
+ *            retType: 1=byte(len 4), 2=uint16 LE(len 5),
+ *                     3=US-ASCII log(ns=0, proc=255, len 3..64),
+ *                     4=uint32 LE(len 7)
  */
 
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <stdint.h>
+#include "wifi_config.h"
 
-// Uncomment to make the ESP32 create its own Wi-Fi hotspot (192.168.4.1)
-// instead of joining an existing Wi-Fi network (STA mode).
-// #define WIFI_AP_MODE
-
-#ifdef WIFI_AP_MODE
-const char* AP_PASS = "kojo1234"; // at least 8 chars for WPA2
-#else
-const char* WIFI_SSID = "PantNet6";
-const char* WIFI_PASS = "agoodsecurekey";
-#endif
-
-const char* MDNS_NAME = "kojo-esp32"; // reachable as kojo-esp32.local
-const uint16_t TCP_PORT = 7777;
-
-#define IN_PACK_MAX_SIZE (64) // payload only -- ns, proc, args
-#define OUT_PACK_HDR_SIZE (3) // ret val type, ns, and proc
+#define IN_PACK_MAX_SIZE (64)       // payload only -- ns, proc, args
+#define OUT_PACK_HDR_SIZE (3)       // ret val type, ns, and proc
+#define FRAME_TIMEOUT_MS (1000UL)   // inter-byte timeout for incomplete frames
+#define WRITE_TIMEOUT_MS (1500UL)   // max stall time while writing a reply frame
 #define ULTRASONIC_TIMEOUT_US (1000000UL)
 
 // Put in a delay of at least 100ms in your Kojo loop if you turn debug on
@@ -48,8 +44,9 @@ unsigned long lastReconnectAttemptMs = 0;
 
 uint8_t incoming_packet[IN_PACK_MAX_SIZE];
 int counter = 0;
-int state = 1;
+int state = 1; // 1 = waiting for packet length, 2 = reading packet payload
 int packetSize = 0;
+unsigned long lastByteMs = 0;
 
 // For Ultrasonic sensor
 uint8_t triggerPin = 0;
@@ -60,6 +57,54 @@ void resetParser() {
   counter = 0;
   state = 1;
   packetSize = 0;
+  lastByteMs = 0;
+}
+
+void dropClient(const char* reason) {
+  if (!client && !clientWasConnected) {
+    return;
+  }
+  if (client) {
+    client.stop();
+  }
+  clientWasConnected = false;
+  resetParser();
+  Serial.print("Kojo client disconnected (");
+  Serial.print(reason);
+  Serial.println(").");
+}
+
+bool isValidPin(uint8_t pin, bool forOutput) {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  // GPIO 26-32 are SPI flash; GPIO 33-37 are octal flash / PSRAM on ESP32-S3R2.
+  if (pin > 48) return false;
+  if (pin >= 26 && pin <= 37) return false;
+  (void)forOutput;
+  return true;
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+  // GPIO 6-11 are SPI flash; GPIO 34-39 are input-only.
+  if (pin > 39) return false;
+  if (pin >= 6 && pin <= 11) return false;
+  if (forOutput && pin >= 34) return false;
+  return true;
+#elif defined(CONFIG_IDF_TARGET_ESP32C3)
+  // GPIO 11-17 are SPI flash.
+  if (pin > 21) return false;
+  if (pin >= 11 && pin <= 17) return false;
+  (void)forOutput;
+  return true;
+#else
+  (void)forOutput;
+  return pin <= 48;
+#endif
+}
+
+bool checkPin(uint8_t pin, bool forOutput) {
+  if (!isValidPin(pin, forOutput)) {
+    sendLog(String("Invalid/reserved GPIO pin: ") + pin);
+    return false;
+  }
+  return true;
 }
 
 void startNetwork() {
@@ -147,12 +192,15 @@ void loop() {
   }
 
   if (client && client.connected()) {
+    // Expire incomplete frames even when no further bytes arrive
+    if (state == 2 && (millis() - lastByteMs >= FRAME_TIMEOUT_MS)) {
+      sendLog("Incomplete frame timeout; closing connection.");
+      dropClient("incomplete frame timeout");
+      return;
+    }
     processClient();
   } else if (clientWasConnected) {
-    client.stop();
-    clientWasConnected = false;
-    resetParser();
-    Serial.println("Kojo client disconnected.");
+    dropClient("peer closed");
   }
 }
 
@@ -162,14 +210,14 @@ void processClient() {
     if (raw < 0) {
       break;
     }
+    lastByteMs = millis();
+
     switch (state) {
       case 1: // new packet
         packetSize = raw;
         if (packetSize < 2 || packetSize > IN_PACK_MAX_SIZE) {
           sendLog("Invalid packet size; closing connection.");
-          client.stop();
-          clientWasConnected = false;
-          resetParser();
+          dropClient("invalid packet size");
           return;
         } else {
           counter = 0;
@@ -177,10 +225,18 @@ void processClient() {
         }
         break;
       case 2: // reading packet
+        if (counter >= IN_PACK_MAX_SIZE) {
+          sendLog("Packet buffer overflow; closing connection.");
+          dropClient("packet overflow");
+          return;
+        }
         incoming_packet[counter++] = (uint8_t)raw;
         if (counter == packetSize) {
           counter = 0;
           dispatchProc();
+          if (!client || !client.connected()) {
+            return;
+          }
           counter = 0;
           packetSize = 0;
           state = 1;
@@ -190,22 +246,30 @@ void processClient() {
   }
 }
 
-void writeFrame(const uint8_t* frame, size_t len) {
+bool writeFrame(const uint8_t* frame, size_t len) {
   if (!client || !client.connected()) {
-    return;
+    return false;
   }
   size_t written = 0;
+  unsigned long lastProgressMs = millis();
   while (written < len && client.connected()) {
     size_t n = client.write(frame + written, len - written);
-    if (n == 0) {
-      yield();
-      if (!client.connected()) {
-        break;
-      }
-    } else {
+    if (n > 0) {
       written += n;
+      lastProgressMs = millis();
+    } else {
+      if (millis() - lastProgressMs >= WRITE_TIMEOUT_MS) {
+        dropClient("write timeout");
+        return false;
+      }
+      yield();
     }
   }
+  if (written < len) {
+    dropClient("partial write");
+    return false;
+  }
+  return true;
 }
 
 void sendLog(const String& msg) {
@@ -225,6 +289,9 @@ void sendLog(const String& msg) {
 }
 
 uint8_t readByte() {
+  if (counter >= packetSize || counter >= IN_PACK_MAX_SIZE) {
+    return 0;
+  }
   return incoming_packet[counter++];
 }
 
@@ -308,14 +375,16 @@ void dispatchProc() {
           b2 = readByte();
           // Map Kojo/AVR constants (0=INPUT, 1=OUTPUT, 2=INPUT_PULLUP) to ESP32 constants
           uint8_t mode;
+          bool forOutput = false;
           switch (b2) {
             case 0: mode = INPUT; break;
-            case 1: mode = OUTPUT; break;
+            case 1: mode = OUTPUT; forOutput = true; break;
             case 2: mode = INPUT_PULLUP; break;
             default:
               sendLog("Unsupported pinMode.");
               return;
           }
+          if (!checkPin(b1, forOutput)) break;
           debugLog(String("pinMode(") + b1 + ", " + b2 + ")");
           pinMode(b1, mode);
           break;
@@ -324,18 +393,25 @@ void dispatchProc() {
           if (!expectArgs(2)) break;
           b1 = readByte();
           b2 = readByte();
+          if (b2 > 1) {
+            sendLog("Invalid digitalWrite value.");
+            break;
+          }
+          if (!checkPin(b1, true)) break;
           debugLog(String("digitalWrite(") + b1 + ", " + b2 + ")");
           digitalWrite(b1, b2 ? HIGH : LOW);
           break;
         case 3: // digitalRead
           if (!expectArgs(1)) break;
           b1 = readByte();
+          if (!checkPin(b1, false)) break;
           debugLog(String("digitalRead(") + b1 + ")");
           returnByte(1, 3, digitalRead(b1) ? 1 : 0);
           break;
         case 4: // analogRead
           if (!expectArgs(1)) break;
           b1 = readByte();
+          if (!checkPin(b1, false)) break;
           debugLog(String("analogRead(") + b1 + ")");
           returnInt(1, 4, (uint16_t)analogRead(b1));
           break;
@@ -343,16 +419,24 @@ void dispatchProc() {
           if (!expectArgs(3)) break;
           b1 = readByte();
           i1 = readInt();
+          if (!checkPin(b1, true)) break;
+          if (i1 == 0) {
+            sendLog("tone() frequency must be > 0.");
+            break;
+          }
           tone(b1, i1);
           break;
         case 6: // noTone(pin)
           if (!expectArgs(1)) break;
-          noTone(readByte());
+          b1 = readByte();
+          if (!checkPin(b1, true)) break;
+          noTone(b1);
           break;
         case 7: // analogWrite(pin, value)
           if (!expectArgs(2)) break;
           b1 = readByte();
           b2 = readByte();
+          if (!checkPin(b1, true)) break;
           debugLog(String("analogWrite(") + b1 + ", " + b2 + ")");
           analogWrite(b1, b2);
           break;
@@ -361,6 +445,11 @@ void dispatchProc() {
           b1 = readByte();
           i1 = readInt();
           i2 = readInt();
+          if (!checkPin(b1, true)) break;
+          if (i1 == 0) {
+            sendLog("tone() frequency must be > 0.");
+            break;
+          }
           tone(b1, i1, i2);
           break;
         default:
@@ -371,15 +460,19 @@ void dispatchProc() {
 
     case 4: // Ultrasonic sensor (built-in GPIO + pulseIn only)
       switch (proc) {
-        case 1: // init
+        case 1: { // init
           if (!expectArgs(2)) break;
-          triggerPin = readByte();
-          echoPin = readByte();
+          uint8_t trig = readByte();
+          uint8_t echo = readByte();
+          if (!checkPin(trig, true) || !checkPin(echo, false)) break;
+          triggerPin = trig;
+          echoPin = echo;
           debugLog(String("Ultrasonic.init(") + triggerPin + ", " + echoPin + ")");
           pinMode(triggerPin, OUTPUT);
           pinMode(echoPin, INPUT);
           ultrasonicInitialized = true;
           break;
+        }
         case 2: // pingMicroSecs
           if (!expectArgs(0)) break;
           if (!ultrasonicInitialized) {
