@@ -9,7 +9,8 @@ To set up the Kojo-Arduino bridge, you need to do the following:
 
 Once the Kojo-Arduino bridge is set up, you can start writing [Kojo based Arduino programs](https://github.com/litan/kojo-arduino/blob/master/examples/darkness-led.kojo).
 
+Bridge command payloads are limited to 64 bytes. `SoftSerial.println` and `Oled.println` accept at most 60 bytes after US-ASCII encoding; longer text is rejected before anything is sent. Upload the updated firmware together with the updated Kojo bridge to use this limit. If the firmware receives an invalid packet size, it discards further input until the board is reset.
+
 A bunch of examples are available to help you get going:
 * [Examples folder](https://github.com/litan/kojo-arduino/tree/master/examples) in this repo.
 * [Ports of the examples](https://github.com/litan/kojo-arduino/tree/master/starterkit) in the [official Arduino Starter Kit](http://arduino.cc/en/Main/ArduinoStarterKit).
-
