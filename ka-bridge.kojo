@@ -5,65 +5,44 @@
  * Version 3 (the "License"); you may not use this file
  * except in compliance with the License. You may obtain a copy of
  * the License at http://www.gnu.org/copyleft/gpl.html
+ *
+ * USB-Serial client bridge for ka_bridge.ino (AVR Arduino) and
+ * ka_bridge_esp32.ino (ESP32 / ESP32-S3).
  */
 
 import jssc.SerialPortList
 import jssc.SerialPort
 import jssc.SerialPortEventListener
 import jssc.SerialPortEvent
-import concurrent.Promise
-import concurrent.Future
-import concurrent.Await
+import concurrent.{Await, Promise, TimeoutException}
 import concurrent.duration._
 import java.nio.ByteBuffer
-import java.util.prefs.Preferences
-import java.util.Date
+import java.util.{Date, Timer, TimerTask}
 
 clearOutput()
-@volatile var serialPort: SerialPort = _
-@volatile var bytePromise: Promise[Byte] = _
-@volatile var intPromise: Promise[Int] = _
-@volatile var longPromise: Promise[Long] = _
 
-def writeArray(arr: Array[Byte]) {
-    debugMsg(s"Arduino <- ${arr.toList}")
-    arr.foreach { b =>
-        var written = false
-        do {
-            written = serialPort.writeByte(b)
-        } while (written == false)
-    }
-}
-
-val MaxArduinoInt = math.pow(2, 16).toInt
-val MaxArduinoByte = math.pow(2, 8).toInt
+val MaxArduinoInt = 65536
+val MaxArduinoByte = 256
+val MaxPacketSize = 64
 val MaxArduinoStringBytes = 60 // 64-byte payload minus namespace, procedure, and string length
+val FrameTimeoutMs = 1000L
+val RequestTimeout = 5.seconds
 
-// write out an arduino unsigned int
-val intArray = new Array[Byte](2)
-def writeInt(i: Int) {
-    require(i < MaxArduinoInt, s"writeInt(n) - an Arduino unsigned int has to be less than: $MaxArduinoInt")
-    intArray(0) = (i & 0x00FF).toByte
-    intArray(1) = (i >> 8).toByte
-    writeArray(intArray)
-}
+final class PendingRequest[T](
+    val retType: Int,
+    val ns: Int,
+    val proc: Int,
+    val expectedPayloadLen: Int,
+    val promise: Promise[T] = Promise[T]()
+)
 
-def writeSignedInt(i0: Int) {
-    require(i0 < Short.MaxValue && i0 > Short.MinValue, s"writeSignedInt(n) - an Arduino signed int has to be in the range: ${Short.MinValue} - ${Short.MaxValue}")
-    val i = i0.toShort
-    intArray(0) = (i & 0x00FF).toByte
-    intArray(1) = ((i >> 8) & 0x00FF).toByte
-    writeArray(intArray)
-}
-
-def writeString(s: String) {
-    val stringArray = s.getBytes("US-ASCII")
-    writeArray(stringArray)
-}
-
-def awaitResult[T](f: Future[T]): T = {
-    Await.result(f, 5.seconds)
-}
+@volatile var serialPort: SerialPort = _
+@volatile var activeReader: SerialPortReader = _
+@volatile var closing: Boolean = false
+@volatile var sessionFault: Throwable = _
+@volatile var pendingRequest: PendingRequest[_] = _
+val sessionLock = new AnyRef
+val writeLock = new AnyRef
 
 val debug = false
 def debugMsg(msg: => String) {
@@ -72,119 +51,346 @@ def debugMsg(msg: => String) {
     }
 }
 
-class SerialPortReader extends SerialPortEventListener {
-    @volatile var currData = ByteBuffer.allocate(0)
-    @volatile var state = 1 // new packet
-    @volatile var packetSize = 0
-    @volatile var bytesAvailable = 0
+def ensureConnected() {
+    val fault = sessionFault
+    if (fault != null) {
+        throw new IllegalStateException(s"Serial bridge session closed: ${fault.getMessage}", fault)
+    }
+    if (closing || serialPort == null || !serialPort.isOpened()) {
+        throw new IllegalStateException("Serial bridge is not connected.")
+    }
+}
 
-    def readByte: Byte = {
-        currData.get
+def closePortQuietly(port: SerialPort, purge: Boolean = false) {
+    if (port == null) return
+    try {
+        if (port.isOpened()) {
+            if (purge) {
+                try {
+                    port.purgePort(SerialPort.PURGE_RXCLEAR | SerialPort.PURGE_TXCLEAR)
+                }
+                catch { case _: Throwable => }
+            }
+            port.closePort()
+        }
+    }
+    catch {
+        case _: Throwable =>
+    }
+}
+
+def faultSession(cause: Throwable, targetPort: SerialPort = serialPort) {
+    val (toClose, readerToStop) = sessionLock.synchronized {
+        if (targetPort != null && targetPort != serialPort) {
+            (None, None) // stale callback from an already-replaced port
+        }
+        else {
+            if (sessionFault == null) {
+                sessionFault = cause
+            }
+            val req = pendingRequest
+            pendingRequest = null
+            if (req != null && !req.promise.isCompleted) {
+                req.promise.tryFailure(cause)
+            }
+            val p = serialPort
+            val r = activeReader
+            activeReader = null
+            (Option(p), Option(r))
+        }
+    }
+    readerToStop.foreach(_.shutdown())
+    toClose.foreach(closePortQuietly(_))
+}
+
+def writeArray(arr: Array[Byte]) {
+    writeLock.synchronized {
+        ensureConnected()
+        val p = serialPort
+        try {
+            debugMsg(s"Arduino <- ${arr.toList}")
+            val ok = p.writeBytes(arr)
+            if (!ok) {
+                throw new IllegalStateException("Failed to write command packet to serial port.")
+            }
+        }
+        catch {
+            case t: Throwable =>
+                faultSession(t, p)
+                throw t
+        }
+    }
+}
+
+def sendAndAwait[T](
+    command: Array[Byte],
+    retType: Int,
+    ns: Int,
+    proc: Int,
+    expectedPayloadLen: Int
+): T = {
+    val req = new PendingRequest[T](retType, ns, proc, expectedPayloadLen)
+    val p = sessionLock.synchronized {
+        ensureConnected()
+        if (pendingRequest != null) {
+            throw new IllegalStateException("Concurrent bridge requests are not supported.")
+        }
+        pendingRequest = req
+        serialPort
     }
 
-    def readInt: Int = {
-        val lowByte: Int = readByte & 0x00FF
-        val hiByte: Int = readByte & 0x00FF
-        hiByte << 8 | lowByte
+    try {
+        writeArray(command)
+        Await.result(req.promise.future, RequestTimeout)
+    }
+    catch {
+        case _: TimeoutException =>
+            val err = new TimeoutException(
+                s"Timed out waiting for reply (ns=$ns, proc=$proc); closing serial session."
+            )
+            faultSession(err, p)
+            throw err
+        case t: InterruptedException =>
+            closing = true
+            sessionLock.synchronized {
+                if (pendingRequest eq req) {
+                    pendingRequest = null
+                }
+            }
+            throw t
+        case t: Throwable =>
+            sessionLock.synchronized {
+                if (pendingRequest eq req) {
+                    pendingRequest = null
+                }
+            }
+            if (!closing) {
+                faultSession(t, p)
+            }
+            throw t
+    }
+}
+
+def checkPin(pin: Byte, context: String) {
+    require(pin >= 0, s"$context - pin must be non-negative, got: $pin")
+}
+
+def checkUnsignedByte(v: Int, context: String) {
+    require(v >= 0 && v < MaxArduinoByte, s"$context - value must be in 0..${MaxArduinoByte - 1}, got: $v")
+}
+
+def checkUnsignedInt(i: Int, context: String) {
+    require(i >= 0 && i < MaxArduinoInt, s"$context - unsigned 16-bit int must be in 0..${MaxArduinoInt - 1}, got: $i")
+}
+
+def checkSignedInt(i: Int, context: String) {
+    require(i >= Short.MinValue && i <= Short.MaxValue, s"$context - signed 16-bit int must be in ${Short.MinValue}..${Short.MaxValue}, got: $i")
+}
+
+def encodeAscii(s: String, context: String): Array[Byte] = {
+    require(s != null, s"$context - string must not be null")
+    var idx = 0
+    while (idx < s.length) {
+        val ch = s.charAt(idx)
+        require(ch <= 0x7F, s"$context - non-ASCII character at index $idx (code ${ch.toInt})")
+        idx += 1
+    }
+    val data = s.getBytes("US-ASCII")
+    require(data.length <= MaxArduinoStringBytes, s"$context - text must be at most $MaxArduinoStringBytes encoded bytes, got: ${data.length}")
+    data
+}
+
+class SerialPortReader(val port: SerialPort) extends SerialPortEventListener {
+    private var currData = ByteBuffer.allocate(0)
+    private var state = 1 // 1 = waiting for packet length, 2 = reading packet payload
+    private var packetSize = 0
+    private var lastByteMs = 0L
+    private var stopped = false
+    private val frameTimer = new Timer("kojo-serial-frame-timer", true)
+    private var timeoutTask: TimerTask = _
+
+    def shutdown(): Unit = synchronized {
+        stopped = true
+        cancelTimeoutTask()
+        frameTimer.cancel()
     }
 
-    def readLong: Long = {
-        val lowByte: Long = readByte & 0x00FF
-        val hiByte: Long = readByte & 0x00FF
-        val hi2Byte: Long = readByte & 0x00FF
-        val hi3Byte: Long = readByte & 0x00FF
-        hi3Byte << 24 | hi2Byte << 16 | hiByte << 8 | lowByte
+    private def cancelTimeoutTask() {
+        if (timeoutTask != null) {
+            timeoutTask.cancel()
+            timeoutTask = null
+        }
     }
 
-    def readString: String = {
-        val buf = new Array[Byte](packetSize - 3)
-        currData.get(buf)
-        new String(buf)
+    private def armTimeoutTask() {
+        cancelTimeoutTask()
+        if (stopped) return
+        val scheduledAt = lastByteMs
+        val task = new TimerTask {
+            def run() {
+                onFrameTimeout(scheduledAt)
+            }
+        }
+        timeoutTask = task
+        try {
+            frameTimer.schedule(task, FrameTimeoutMs)
+        }
+        catch {
+            case _: IllegalStateException =>
+        }
+    }
+
+    private def onFrameTimeout(expectedByteMs: Long) {
+        val timedOut = synchronized {
+            !stopped && state == 2 && lastByteMs == expectedByteMs &&
+            (System.currentTimeMillis() - lastByteMs >= FrameTimeoutMs)
+        }
+        if (timedOut && !closing && sessionFault == null && port == serialPort) {
+            val err = new TimeoutException(s"Incomplete reply frame timed out after ${FrameTimeoutMs}ms.")
+            println(s"Serial bridge protocol error: ${err.getMessage}")
+            faultSession(err, port)
+        }
     }
 
     def serialEvent(event: SerialPortEvent) = synchronized {
-        if (event.isRXCHAR && event.getEventValue > 0) { //If data is available
-            val data = serialPort.readBytes(event.getEventValue)
-            debugMsg(s"Arduino -> ${data.toList}")
-            if (currData.hasRemaining) {
-                val combinedData = ByteBuffer.allocate(currData.remaining + data.length)
-                combinedData.put(currData)
-                combinedData.put(data)
-                currData = combinedData
-                currData.flip()
+        if (stopped || closing || sessionFault != null || port != serialPort) {
+            // Ignore late events for a closed/replaced session
+        }
+        else if (event.isRXCHAR && event.getEventValue > 0) {
+            try {
+                val now = System.currentTimeMillis()
+                if (state == 2 && (now - lastByteMs >= FrameTimeoutMs)) {
+                    throw new TimeoutException(s"Incomplete reply frame timed out after ${FrameTimeoutMs}ms.")
+                }
+                val data = port.readBytes(event.getEventValue)
+                if (data != null && data.length > 0) {
+                    lastByteMs = now
+                    debugMsg(s"Arduino -> ${data.toList}")
+                    if (currData.hasRemaining) {
+                        val combinedData = ByteBuffer.allocate(currData.remaining + data.length)
+                        combinedData.put(currData)
+                        combinedData.put(data)
+                        currData = combinedData
+                        currData.flip()
+                    }
+                    else {
+                        currData = ByteBuffer.wrap(data)
+                    }
+                    parseBuffer()
+                }
             }
-            else {
-                currData = ByteBuffer.wrap(data)
+            catch {
+                case e: Throwable =>
+                    if (!closing && sessionFault == null && port == serialPort) {
+                        println(s"Serial bridge read/protocol error: ${e.getMessage}")
+                        faultSession(e, port)
+                    }
             }
-            handleData0()
         }
     }
 
-    def handleData0() {
-        state match {
-            case 1 =>
-                packetSize = currData.get
-                bytesAvailable = currData.limit() - currData.position()
-                state = 2
-                handleData()
-            case 2 =>
-                bytesAvailable = currData.limit() - currData.position()
-                handleData()
+    private def parseBuffer() {
+        var keepGoing = true
+        while (keepGoing && !stopped && sessionFault == null && currData.hasRemaining) {
+            state match {
+                case 1 =>
+                    packetSize = currData.get() & 0xFF
+                    if (packetSize < 3 || packetSize > MaxPacketSize) {
+                        throw new IllegalStateException(s"Invalid reply packet size: $packetSize")
+                    }
+                    state = 2
+                    if (currData.remaining() >= packetSize) {
+                        dispatchReply()
+                    }
+                    else {
+                        armTimeoutTask()
+                        keepGoing = false
+                    }
+                case 2 =>
+                    if (currData.remaining() >= packetSize) {
+                        dispatchReply()
+                    }
+                    else {
+                        armTimeoutTask()
+                        keepGoing = false
+                    }
+            }
         }
     }
 
-    def handleData() {
-        def drainBytes(n: Int, msg: String) {
-            repeat(n) {
-                readByte
-            }
-            println(msg)
-        }
-        debugMsg(s"  Bytes available: $bytesAvailable, Curr packet size: $packetSize")
-        if (bytesAvailable >= packetSize && bytesAvailable > 0) {
-            readByte match {
-                case 1 => // byte
-                    if (bytePromise != null && !bytePromise.isCompleted) {
-                        readByte; readByte
-                        val d = readByte
-                        bytePromise.success(d)
-                    }
-                    else {
-                        drainBytes(packetSize - 1, "Unexpected Byte received and ignored.")
-                    }
-                case 2 => // int
-                    if (intPromise != null && !intPromise.isCompleted) {
-                        readByte; readByte
-                        val d = readInt
-                        intPromise.success(d)
-                    }
-                    else {
-                        drainBytes(packetSize - 1, "Unexpected Int received and ignored.")
-                    }
-                case 3 => // string
-                    readByte; readByte
-                    val msg = readString
-                    println(s"[Arduino-Log] $msg")
-                case 4 => // long
-                    if (longPromise != null && !longPromise.isCompleted) {
-                        readByte; readByte
-                        val d = readLong
-                        longPromise.success(d)
-                    }
-                    else {
-                        drainBytes(packetSize - 1, "Unexpected Long received and ignored.")
-                    }
-                case _ => // unknown
-                    drainBytes(packetSize - 1, "Unknown data received and ignored.")
-            }
-            packetDone()
-        }
-    }
-
-    def packetDone() {
+    private def dispatchReply() {
+        cancelTimeoutTask()
+        val payload = new Array[Byte](packetSize)
+        currData.get(payload)
         state = 1
-        if (currData.hasRemaining) {
-            handleData0()
+
+        val retType = payload(0) & 0xFF
+        val ns = payload(1) & 0xFF
+        val proc = payload(2) & 0xFF
+
+        retType match {
+            case 3 => // log string (handled independently of pending requests)
+                if (ns != 0 || proc != 255) {
+                    throw new IllegalStateException(s"Unexpected log reply header: ns=$ns, proc=$proc")
+                }
+                val msg = new String(payload, 3, packetSize - 3, "US-ASCII")
+                println(s"[Arduino-Log] $msg")
+
+            case 1 | 2 | 4 =>
+                val expectedSize = retType match {
+                    case 1 => 4
+                    case 2 => 5
+                    case 4 => 7
+                }
+                if (packetSize != expectedSize) {
+                    throw new IllegalStateException(
+                        s"Malformed reply (retType=$retType): expected $expectedSize bytes, got $packetSize"
+                    )
+                }
+
+                val matched: PendingRequest[_] = sessionLock.synchronized {
+                    val req = pendingRequest
+                    if (
+                        req != null &&
+                        !req.promise.isCompleted &&
+                        req.retType == retType &&
+                        req.ns == ns &&
+                        req.proc == proc &&
+                        req.expectedPayloadLen == packetSize
+                    ) {
+                        pendingRequest = null
+                        req
+                    }
+                    else {
+                        null
+                    }
+                }
+
+                if (matched == null) {
+                    throw new IllegalStateException(
+                        s"Unexpected numeric reply (retType=$retType, ns=$ns, proc=$proc)."
+                    )
+                }
+
+                retType match {
+                    case 1 =>
+                        matched.asInstanceOf[PendingRequest[Byte]].promise.trySuccess(payload(3))
+                    case 2 =>
+                        val lo = payload(3) & 0xFF
+                        val hi = payload(4) & 0xFF
+                        matched.asInstanceOf[PendingRequest[Int]].promise.trySuccess((hi << 8) | lo)
+                    case 4 =>
+                        val b0: Long = payload(3) & 0xFFL
+                        val b1: Long = payload(4) & 0xFFL
+                        val b2: Long = payload(5) & 0xFFL
+                        val b3: Long = payload(6) & 0xFFL
+                        matched.asInstanceOf[PendingRequest[Long]].promise.trySuccess(
+                            (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+                        )
+                }
+
+            case _ =>
+                throw new IllegalStateException(s"Unknown reply type: $retType")
         }
     }
 }
@@ -193,42 +399,66 @@ import language.implicitConversions
 implicit def i2b(i: Int) = i.toByte
 
 runInBackground {
-    def connect(portName: String) {
-        serialPort = new SerialPort(portName)
+    def openAndConfigure(portName: String): SerialPort = {
+        val port = new SerialPort(portName)
         println(s"Opening port: $portName (and resetting Arduino board)...")
-        serialPort.openPort()
-        serialPort.setParams(
-            SerialPort.BAUDRATE_115200,
-            SerialPort.DATABITS_8,
-            SerialPort.STOPBITS_1,
-            SerialPort.PARITY_NONE)
+        if (!port.openPort()) {
+            throw new IllegalStateException(s"openPort() returned false for $portName")
+        }
+        try {
+            if (!port.setParams(
+                SerialPort.BAUDRATE_115200,
+                SerialPort.DATABITS_8,
+                SerialPort.STOPBITS_1,
+                SerialPort.PARITY_NONE)) {
+                throw new IllegalStateException(s"setParams() returned false for $portName")
+            }
+            port
+        }
+        catch {
+            case t: Throwable =>
+                closePortQuietly(port)
+                throw t
+        }
     }
 
-    def attachReader() {
+    def attachReader(port: SerialPort): SerialPortReader = {
         // Clear any stale bytes or ESP32 ROM boot banner received during reset
-        serialPort.purgePort(SerialPort.PURGE_RXCLEAR)
-        serialPort.setEventsMask(SerialPort.MASK_RXCHAR)
-        serialPort.addEventListener(new SerialPortReader())
+        port.purgePort(SerialPort.PURGE_RXCLEAR)
+        if (!port.setEventsMask(SerialPort.MASK_RXCHAR)) {
+            throw new IllegalStateException("setEventsMask() returned false.")
+        }
+        val reader = new SerialPortReader(port)
+        sessionLock.synchronized {
+            serialPort = port
+            activeReader = reader
+            closing = false
+            sessionFault = null
+            pendingRequest = null
+        }
+        port.addEventListener(reader)
+        reader
+    }
+
+    def cleanupProbe(port: SerialPort, reader: SerialPortReader) {
+        sessionLock.synchronized {
+            if (activeReader eq reader) activeReader = null
+            if (serialPort eq port) serialPort = null
+            pendingRequest = null
+            sessionFault = null
+        }
+        if (reader != null) reader.shutdown()
+        closePortQuietly(port)
     }
 
     def ping(): Boolean = {
-        val command = Array[Byte](2, 0, 1)
-        intPromise = Promise()
         try {
-            writeArray(command)
-            val ret = awaitResult(intPromise.future)
-            if (ret == 0xF0F0) {
-                true
-            }
-            else {
-                println("Saw (maybe) old response on the line. Reading ping response again...")
-                // maybe old packet on the line; try one more time
-                intPromise = Promise()
-                val ret = awaitResult(intPromise.future)
-                if (ret == 0xF0F0) true else false
-            }
+            val ret = sendAndAwait[Int](Array[Byte](2, 0, 1), retType = 2, ns = 0, proc = 1, expectedPayloadLen = 5)
+            ret == 0xF0F0
         }
         catch {
+            case e: InterruptedException =>
+                throw e
             case e: Exception =>
                 println(s"Ping hurdle: $e")
                 false
@@ -236,30 +466,26 @@ runInBackground {
     }
 
     def connectAndCheck(portName: String): Boolean = {
+        var port: SerialPort = null
+        var reader: SerialPortReader = null
         try {
-            connect(portName)
+            port = openAndConfigure(portName)
             debugMsg("Connection done; waiting for board startup...")
             pause(2)
-            attachReader()
+            reader = attachReader(port)
             debugMsg("Pinging...")
             val good = ping()
             if (!good) {
-                serialPort.closePort()
+                cleanupProbe(port, reader)
             }
             good
         }
         catch {
             case e: InterruptedException =>
-                try {
-                    if (serialPort != null && serialPort.isOpened()) serialPort.closePort()
-                }
-                catch { case _: Throwable => }
+                cleanupProbe(port, reader)
                 throw e
             case t: Throwable =>
-                try {
-                    if (serialPort != null && serialPort.isOpened()) serialPort.closePort()
-                }
-                catch { case _: Throwable => }
+                cleanupProbe(port, reader)
                 println(s"Connect hurdle: $t")
                 false
         }
@@ -270,15 +496,9 @@ runInBackground {
     val knownPort = prefs.get("arduino.port", null)
     if (knownPort != null) {
         println(s"Last successful connection to: $knownPort")
-        try {
-            val good = connectAndCheck(knownPort)
-            if (good) {
-                arduinoPort = Some(knownPort)
-            }
-        }
-        catch {
-            case t: Throwable =>
-                println(s"Problem connecting to last used port: ${t.getMessage}\n")
+        val good = connectAndCheck(knownPort)
+        if (good) {
+            arduinoPort = Some(knownPort)
         }
     }
     if (!arduinoPort.isDefined) {
@@ -300,20 +520,28 @@ runInBackground {
         throw new RuntimeException("Unable to find an Arduino port with the Kojo-Arduino bridge running at the other end.")
     }
 
+    var closed = false
     def done() {
+        if (closed) return
+        closed = true
+        closing = true
         println("")
         println(s"Closing port: ${arduinoPort.get}")
         println(s"Stopped at: ${new Date}")
         println("--")
-        try {
-            if (serialPort.isOpened()) {
-                serialPort.purgePort(SerialPort.PURGE_RXCLEAR | SerialPort.PURGE_TXCLEAR)
-                serialPort.closePort()
+        val (p, r) = sessionLock.synchronized {
+            val req = pendingRequest
+            pendingRequest = null
+            if (req != null && !req.promise.isCompleted) {
+                req.promise.tryFailure(new IllegalStateException("Serial bridge stopped."))
             }
+            val port = serialPort
+            val reader = activeReader
+            activeReader = null
+            (port, reader)
         }
-        catch {
-            case _: Throwable =>
-        }
+        if (r != null) r.shutdown()
+        closePortQuietly(p, purge = true)
     }
 
     println(s"Started at: ${new Date}")
@@ -333,54 +561,67 @@ runInBackground {
 // API
 
 def pinMode(pin: Byte, mode: Byte) {
-    // INPUT - 0; OUTPUT - 1
+    // INPUT - 0; OUTPUT - 1; INPUT_PULLUP - 2
+    checkPin(pin, "pinMode()")
+    require(mode == INPUT || mode == OUTPUT || mode == INPUT_PULLUP, s"pinMode() - invalid mode: $mode")
     val command = Array[Byte](4, 1, 1, pin, mode)
-    //                        sz,ns,cmd,arg1,arg2
     writeArray(command)
 }
 
 def digitalWrite(pin: Byte, value: Byte) {
     // LOW - 0; HIGH - 1
+    checkPin(pin, "digitalWrite()")
+    require(value == LOW || value == HIGH, s"digitalWrite() - value must be LOW(0) or HIGH(1), got: $value")
     val command = Array[Byte](4, 1, 2, pin, value)
-    //                        sz,ns,cmd,arg1,arg2
     writeArray(command)
 }
 
 def digitalRead(pin: Byte): Byte = {
+    checkPin(pin, "digitalRead()")
     val command = Array[Byte](3, 1, 3, pin)
-    //                        sz,ns,cmd,arg1
-    bytePromise = Promise()
-    writeArray(command)
-    awaitResult(bytePromise.future)
+    sendAndAwait[Byte](command, retType = 1, ns = 1, proc = 3, expectedPayloadLen = 4)
 }
 
 def analogWrite(pin: Byte, value: Int) {
-    require(value < MaxArduinoByte, s"analogWrite() - value has to be less than: $MaxArduinoByte")
+    checkPin(pin, "analogWrite()")
+    checkUnsignedByte(value, "analogWrite()")
     val command = Array[Byte](4, 1, 7, pin, value.toByte)
-    //                        sz,ns,cmd,arg1,arg2
     writeArray(command)
 }
 
 def analogRead(pin: Byte): Int = {
+    checkPin(pin, "analogRead()")
     val command = Array[Byte](3, 1, 4, pin)
-    //                        sz,ns,cmd, arg1
-    intPromise = Promise()
-    writeArray(command)
-    awaitResult(intPromise.future)
+    sendAndAwait[Int](command, retType = 2, ns = 1, proc = 4, expectedPayloadLen = 5)
 }
 
 def tone(pin: Byte, freq: Int) {
-    writeArray(Array[Byte](5, 1, 5, pin))
-    writeInt(freq)
+    checkPin(pin, "tone()")
+    require(freq >= 1 && freq < MaxArduinoInt, s"tone() - freq must be in 1..${MaxArduinoInt - 1}, got: $freq")
+    val command = Array[Byte](
+        5, 1, 5, pin,
+        (freq & 0x00FF).toByte,
+        ((freq >> 8) & 0x00FF).toByte
+    )
+    writeArray(command)
 }
 
 def tone(pin: Byte, freq: Int, duration: Int) {
-    writeArray(Array[Byte](7, 1, 8, pin))
-    writeInt(freq)
-    writeInt(duration)
+    checkPin(pin, "tone()")
+    require(freq >= 1 && freq < MaxArduinoInt, s"tone() - freq must be in 1..${MaxArduinoInt - 1}, got: $freq")
+    checkUnsignedInt(duration, "tone() duration")
+    val command = Array[Byte](
+        7, 1, 8, pin,
+        (freq & 0x00FF).toByte,
+        ((freq >> 8) & 0x00FF).toByte,
+        (duration & 0x00FF).toByte,
+        ((duration >> 8) & 0x00FF).toByte
+    )
+    writeArray(command)
 }
 
 def noTone(pin: Byte) {
+    checkPin(pin, "noTone()")
     writeArray(Array[Byte](3, 1, 6, pin))
 }
 
@@ -388,14 +629,14 @@ object Servo {
     // proxy for servo library
     // namespace (ns) = 2
     def attach(pin: Byte) {
+        checkPin(pin, "Servo.attach()")
         val command = Array[Byte](3, 2, 1, pin)
-        //                        sz,ns,cmd,arg1
         writeArray(command)
     }
 
     def write(angle: Int) {
+        checkUnsignedByte(angle, "Servo.write()")
         val command = Array[Byte](3, 2, 2, angle.toByte)
-        //                        sz,ns,cmd,arg1
         writeArray(command)
     }
 }
@@ -405,39 +646,36 @@ object SoftSerial {
     // namespace (ns) = 3
 
     def begin(baud: Int) {
-        val command = Array[Byte](4, 3, 1)
-        //                        sz,ns,cmd
+        require(baud >= 1 && baud < MaxArduinoInt, s"SoftSerial.begin() - baud must be in 1..${MaxArduinoInt - 1}, got: $baud")
+        val command = Array[Byte](
+            4, 3, 1,
+            (baud & 0x00FF).toByte,
+            ((baud >> 8) & 0x00FF).toByte
+        )
         writeArray(command)
-        writeInt(baud)
     }
 
     def available(): Int = {
         val command = Array[Byte](2, 3, 2)
-        //                        sz,ns,cmd
-        intPromise = Promise()
-        writeArray(command)
-        awaitResult(intPromise.future)
+        sendAndAwait[Int](command, retType = 2, ns = 3, proc = 2, expectedPayloadLen = 5)
     }
 
     def read(): Int = {
         val command = Array[Byte](2, 3, 3)
-        //                        sz,ns,cmd
-        intPromise = Promise()
-        writeArray(command)
-        awaitResult(intPromise.future)
+        sendAndAwait[Int](command, retType = 2, ns = 3, proc = 3, expectedPayloadLen = 5)
     }
 
     def println(s: String): Int = {
-        val data = s.getBytes("US-ASCII")
+        val data = encodeAscii(s, "SoftSerial.println()")
         val len = data.length
-        require(len <= MaxArduinoStringBytes, s"SoftSerial.println() - text must be at most $MaxArduinoStringBytes encoded bytes")
-        val command = Array[Byte](2 + 2 + len, 3, 4)
-        //                        sz,ns,cmd
-        intPromise = Promise()
-        writeArray(command)
-        writeInt(len)
-        writeArray(data)
-        awaitResult(intPromise.future)
+        val command = new Array[Byte](1 + 2 + 2 + len)
+        command(0) = (2 + 2 + len).toByte
+        command(1) = 3
+        command(2) = 4
+        command(3) = (len & 0x00FF).toByte
+        command(4) = ((len >> 8) & 0x00FF).toByte
+        System.arraycopy(data, 0, command, 5, len)
+        sendAndAwait[Int](command, retType = 2, ns = 3, proc = 4, expectedPayloadLen = 5)
     }
 }
 
@@ -446,125 +684,116 @@ object UltraSonic {
     // namespace (ns) = 4
 
     def init(triggerPin: Byte, echoPin: Byte) {
+        checkPin(triggerPin, "UltraSonic.init() triggerPin")
+        checkPin(echoPin, "UltraSonic.init() echoPin")
         val command = Array[Byte](4, 4, 1, triggerPin, echoPin)
-        //                        sz,ns,cmd,arg1, arg2
         writeArray(command)
     }
 
     def pingMicroSecs(): Long = {
         val command = Array[Byte](2, 4, 2)
-        //                        sz,ns,cmd
-        longPromise = Promise()
-        writeArray(command)
-        awaitResult(longPromise.future)
+        sendAndAwait[Long](command, retType = 4, ns = 4, proc = 2, expectedPayloadLen = 7)
     }
 }
 
 object ZumoMotors {
-    // proxy for ultrasonic sensor
+    // proxy for Zumo motors
     // namespace (ns) = 5
 
+    private def buildSpeedCommand(proc: Byte, speed: Int, context: String): Array[Byte] = {
+        require(speed >= -400 && speed <= 400, s"$context - speed must be in -400..400, got: $speed")
+        checkSignedInt(speed, context)
+        val s = speed.toShort
+        Array[Byte](
+            4, 5, proc,
+            (s & 0x00FF).toByte,
+            ((s >> 8) & 0x00FF).toByte
+        )
+    }
+
     def init() {
-        val command = Array[Byte](2, 5, 1)
-        //                        sz,ns,cmd
-        writeArray(command)
+        writeArray(Array[Byte](2, 5, 1))
     }
 
     def setLeftSpeed(speed: Int) {
-        val command = Array[Byte](4, 5, 2)
-        //                        sz,ns,cmd
-        writeArray(command)
-        writeSignedInt(speed)
+        writeArray(buildSpeedCommand(2, speed, "ZumoMotors.setLeftSpeed()"))
     }
 
     def setRightSpeed(speed: Int) {
-        val command = Array[Byte](4, 5, 3)
-        //                        sz,ns,cmd
-        writeArray(command)
-        writeSignedInt(speed)
+        writeArray(buildSpeedCommand(3, speed, "ZumoMotors.setRightSpeed()"))
     }
 }
 
 object Oled {
     // proxy for oled display
-    // namespace (ns) = 6 
+    // namespace (ns) = 6
 
     def init(i2CAddr: Int) {
-        val i2c = i2CAddr.toShort
-        val command = Array[Byte](4, 6, 1)
-        //                        sz,ns,cmd
+        checkUnsignedInt(i2CAddr, "Oled.init()")
+        val command = Array[Byte](
+            4, 6, 1,
+            (i2CAddr & 0x00FF).toByte,
+            ((i2CAddr >> 8) & 0x00FF).toByte
+        )
         writeArray(command)
-        writeInt(i2c)
     }
 
     def clearDisplay() {
-        val command = Array[Byte](2, 6, 2)
-        //                        sz,ns,cmd
-        writeArray(command)
+        writeArray(Array[Byte](2, 6, 2))
     }
 
     def println(msg: String) {
-        val data = msg.getBytes("US-ASCII")
+        val data = encodeAscii(msg, "Oled.println()")
         val len = data.length
-        require(len <= MaxArduinoStringBytes, s"Oled.println() - text must be at most $MaxArduinoStringBytes encoded bytes")
-        val command = Array[Byte](2 + 2 + len, 6, 3)
-        //                        sz,ns,cmd
+        val command = new Array[Byte](1 + 2 + 2 + len)
+        command(0) = (2 + 2 + len).toByte
+        command(1) = 6
+        command(2) = 3
+        command(3) = (len & 0x00FF).toByte
+        command(4) = ((len >> 8) & 0x00FF).toByte
+        System.arraycopy(data, 0, command, 5, len)
         writeArray(command)
-        writeInt(len)
-        writeArray(data)
     }
 
     def startScrollRight(start: Byte, end: Byte) {
-        val command = Array[Byte](4, 6, 4, start, end)
-        //                        sz,ns,cmd
-        writeArray(command)
+        require(start >= 0 && end >= 0, s"Oled.startScrollRight() - page bounds must be non-negative: ($start, $end)")
+        writeArray(Array[Byte](4, 6, 4, start, end))
     }
 
     def stopScroll() {
-        val command = Array[Byte](2, 6, 5)
-        //                        sz,ns,cmd
-        writeArray(command)
+        writeArray(Array[Byte](2, 6, 5))
     }
 
     def startScrollDiagRight(start: Byte, end: Byte) {
-        val command = Array[Byte](4, 6, 6, start, end)
-        //                        sz,ns,cmd
-        writeArray(command)
+        require(start >= 0 && end >= 0, s"Oled.startScrollDiagRight() - page bounds must be non-negative: ($start, $end)")
+        writeArray(Array[Byte](4, 6, 6, start, end))
     }
 
-//    def sendSignedInt(n: Int) {
-//        val command = Array[Byte](4, 6, 7)
-//        //                        sz,ns,cmd
-//        writeArray(command)
-//        writeSignedInt(n)
-//    }
-
     def startScrollLeft(start: Byte, end: Byte) {
-        val command = Array[Byte](4, 6, 7, start, end)
-        //                        sz,ns,cmd
-        writeArray(command)
+        require(start >= 0 && end >= 0, s"Oled.startScrollLeft() - page bounds must be non-negative: ($start, $end)")
+        writeArray(Array[Byte](4, 6, 7, start, end))
     }
 
     def startScrollDiagLeft(start: Byte, end: Byte) {
-        val command = Array[Byte](4, 6, 8, start, end)
-        //                        sz,ns,cmd
-        writeArray(command)
+        require(start >= 0 && end >= 0, s"Oled.startScrollDiagLeft() - page bounds must be non-negative: ($start, $end)")
+        writeArray(Array[Byte](4, 6, 8, start, end))
     }
 
     def setTextSize(size: Byte) {
-        val command = Array[Byte](3, 6, 9, size)
-        //                        sz,ns,cmd
-        writeArray(command)
+        require(size >= 1, s"Oled.setTextSize() - size must be >= 1, got: $size")
+        writeArray(Array[Byte](3, 6, 9, size))
     }
 
     def setTextColor(color: Int) {
-        val command = Array[Byte](4, 6, 10)
-        //                        sz,ns,cmd
+        checkUnsignedInt(color, "Oled.setTextColor()")
+        val command = Array[Byte](
+            4, 6, 10,
+            (color & 0x00FF).toByte,
+            ((color >> 8) & 0x00FF).toByte
+        )
         writeArray(command)
-        writeInt(color)
     }
 }
-
 
 val INPUT, LOW = 0.toByte
 val OUTPUT, HIGH = 1.toByte

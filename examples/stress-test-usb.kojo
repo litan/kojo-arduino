@@ -25,13 +25,15 @@ def setup() {
     pinMode(ledPin, OUTPUT)
     pinMode(pullupPin, INPUT_PULLUP)
 
-    println("=== 1. Client-side validation check ===")
+    println("=== 1. Client-side pre-send validation checks ===")
     expectReject("analogWrite > 255") { analogWrite(ledPin, 256) }
+    expectReject("analogWrite < 0") { analogWrite(ledPin, -1) }
+    expectReject("digitalWrite > 1") { digitalWrite(ledPin, 2) }
+    expectReject("tone freq == 0") { tone(ledPin, 0) }
+    expectReject("negative pin") { pinMode(-1, OUTPUT) }
 
-    println("=== 2. Firmware-side validation & reserved GPIO guard (expect [Arduino-Log]) ===")
+    println("=== 2. Firmware-side reserved GPIO guard (expect [Arduino-Log] on ESP32) ===")
     pinMode(33, OUTPUT)      // ESP32-S3 flash/PSRAM pin -- must be rejected safely
-    digitalWrite(ledPin, 2)  // invalid value -- must be rejected safely
-    tone(ledPin, 0)          // freq 0 -- must be rejected safely
 
     val v = digitalRead(pullupPin)
     require(v == HIGH, s"Expected HIGH on pullupPin($pullupPin), got $v")
